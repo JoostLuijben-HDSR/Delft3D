@@ -1,0 +1,181 @@
+# Fork-only CI: builds D-Flow FM on Linux with Intel oneAPI, following the external-developer
+# route in doc/compiling_Linux.md, and runs the D-Flow FM kernel unit tests plus a BMI check.
+#
+# The Intel oneAPI compilers (buildtools image) are built inside every job and never pushed.
+# Only the self-built open-source libraries are stored in GHCR, so that every job stays under
+# the 6-hour limit and later runs can skip those steps:
+#   delft3d-ci-tpl-libs     /usr/local from ci/dockerfiles/linux/third-party-libs.Dockerfile
+#   delft3d-ci-conan-cache  Conan cache with all dependencies built from conan/recipes
+name: Fork CI - D-Flow FM kernel tests (Linux, oneAPI)
+
+on:
+  push:
+    branches: ["ci/linux-dflowfm-tests"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  INTEL_ONEAPI_VERSION: "2026"
+  INTEL_FORTRAN_COMPILER: ifx
+
+jobs:
+  tags:
+    runs-on: ubuntu-latest
+    outputs:
+      tpl: ${{ steps.tags.outputs.tpl }}
+      cache: ${{ steps.tags.outputs.cache }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ci/dockerfiles/linux
+            conan
+            .github/fork-ci
+      - id: tags
+        run: |
+          set -eo pipefail
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          h() { cat "$@" | sha256sum | cut -c1-12; }
+          bt=$(h ci/dockerfiles/linux/buildtools.Dockerfile .github/fork-ci/build_buildtools.sh <(echo "$INTEL_ONEAPI_VERSION"))
+          tp=$(h ci/dockerfiles/linux/third-party-libs.Dockerfile <(echo "$bt $INTEL_FORTRAN_COMPILER"))
+          dp=$(h conanfile.py conan.lock run_conan.py .github/fork-ci/env.Dockerfile \
+                 $(find conan -type f | sort) <(echo "$tp"))
+          echo "tpl=ghcr.io/${owner}/delft3d-ci-tpl-libs:tp-${tp}" >> "$GITHUB_OUTPUT"
+          echo "cache=ghcr.io/${owner}/delft3d-ci-conan-cache:dp-${dp}" >> "$GITHUB_OUTPUT"
+          echo "tpl=tp-${tp} cache=dp-${dp}"
+
+  tpl-libs:
+    needs: tags
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      IMAGE: ${{ needs.tags.outputs.tpl }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ci/dockerfiles/linux
+            .github/fork-ci
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Check for existing image
+        id: exists
+        run: |
+          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then echo "found=true" >> "$GITHUB_OUTPUT"; else echo "found=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Free disk space
+        if: steps.exists.outputs.found == 'false'
+        run: bash .github/fork-ci/free_disk.sh
+      - name: Build buildtools image (local only)
+        if: steps.exists.outputs.found == 'false'
+        run: bash .github/fork-ci/build_buildtools.sh
+      - name: Build third-party-libs and push only /usr/local
+        if: steps.exists.outputs.found == 'false'
+        run: |
+          set -eo pipefail
+          docker build . -f ci/dockerfiles/linux/third-party-libs.Dockerfile -t localhost/third-party-libs:local \
+            --build-arg BUILDTOOLS_IMAGE_URL=localhost/buildtools \
+            --build-arg BUILDTOOLS_IMAGE_TAG=local \
+            --build-arg INTEL_ONEAPI_VERSION="$INTEL_ONEAPI_VERSION" \
+            --build-arg INTEL_FORTRAN_COMPILER="$INTEL_FORTRAN_COMPILER" \
+            --build-arg DEBUG=0
+          docker run --rm localhost/third-party-libs:local bash -c 'du -sh /usr/local/*'
+          mkdir -p /tmp/empty
+          printf 'FROM localhost/third-party-libs:local AS src\nFROM scratch\nCOPY --from=src /usr/local/ /usr/local/\n' \
+            | docker build -f - -t "$IMAGE" \
+                --label org.opencontainers.image.source=https://github.com/${{ github.repository }} /tmp/empty
+          bash .github/fork-ci/push_image.sh "$IMAGE"
+
+  conan-cache:
+    needs: [tags, tpl-libs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      TPL: ${{ needs.tags.outputs.tpl }}
+      IMAGE: ${{ needs.tags.outputs.cache }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ci/dockerfiles/linux
+            conan
+            .github/fork-ci
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Check for existing image
+        id: exists
+        run: |
+          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then echo "found=true" >> "$GITHUB_OUTPUT"; else echo "found=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Free disk space
+        if: steps.exists.outputs.found == 'false'
+        run: bash .github/fork-ci/free_disk.sh
+      - name: Create the GHCR package before the long build
+        if: steps.exists.outputs.found == 'false'
+        run: |
+          set -eo pipefail
+          mkdir -p /tmp/init && echo "placeholder" > /tmp/init/README
+          printf 'FROM scratch\nCOPY README /README\n' | docker build -f - -t "${IMAGE%%:*}:init" \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} /tmp/init
+          bash .github/fork-ci/push_image.sh "${IMAGE%%:*}:init"
+      - name: Build buildtools image (local only)
+        if: steps.exists.outputs.found == 'false'
+        run: bash .github/fork-ci/build_buildtools.sh
+      - name: Build Conan dependencies and push only the Conan cache
+        if: steps.exists.outputs.found == 'false'
+        run: |
+          set -eo pipefail
+          docker pull "$TPL"
+          docker build . -f .github/fork-ci/env.Dockerfile --target conan-cache -t "$IMAGE" \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --build-arg BUILDTOOLS_IMAGE=localhost/buildtools:local \
+            --build-arg TPL_LIBS_IMAGE="$TPL" \
+            --build-arg INTEL_FORTRAN_COMPILER="$INTEL_FORTRAN_COMPILER"
+          bash .github/fork-ci/push_image.sh "$IMAGE"
+
+  build-and-test:
+    needs: [tags, conan-cache]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      TPL: ${{ needs.tags.outputs.tpl }}
+      CACHE: ${{ needs.tags.outputs.cache }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+      - name: Free disk space
+        run: bash .github/fork-ci/free_disk.sh
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build buildtools image (local only)
+        run: bash .github/fork-ci/build_buildtools.sh
+      - name: Assemble build environment (local only)
+        run: |
+          set -eo pipefail
+          docker pull "$TPL"
+          docker pull "$CACHE"
+          docker build . -f .github/fork-ci/env.Dockerfile --target ci -t localhost/ci:local \
+            --build-arg BUILDTOOLS_IMAGE=localhost/buildtools:local \
+            --build-arg TPL_LIBS_IMAGE="$TPL" \
+            --build-arg CONAN_CACHE_IMAGE="$CACHE" \
+            --build-arg INTEL_FORTRAN_COMPILER="$INTEL_FORTRAN_COMPILER"
+          git checkout -- ci/dockerfiles/linux
+      - name: Build D-Flow FM and run tests
+        run: docker run --rm -v "$GITHUB_WORKSPACE":/src -w /src localhost/ci:local bash .github/fork-ci/build_and_test.sh
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f ci-results/summary.md ]; then cat ci-results/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-results
+          path: ci-results/
+          if-no-files-found: ignore
