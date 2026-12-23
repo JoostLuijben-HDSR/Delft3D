@@ -20,9 +20,10 @@ mkdir -p "$RESULTS"
 SUMMARY="$RESULTS/summary.md"
 KERNEL=src/engines_gpl/dflowfm/packages/dflowfm_kernel/src/dflowfm_kernel/prepost/updatevaluesonobservationstations.f90
 BMI=src/engines_gpl/dflowfm/packages/dflowfm_lib/src/unstruc_bmi.F90
-# The fix commit is the last commit that changed the kernel file; its parent is Deltares main.
-FIX_COMMIT=$(git log -1 --format=%H -- "$KERNEL")
-MAIN_COMMIT=$(git rev-parse "$FIX_COMMIT~1")
+# This commit merges the CI files (first parent) with the PR branch (second parent). The PR branch
+# is itself a merge with Deltares main, so main is the second parent of that merge.
+FIX_COMMIT=$(git rev-parse HEAD^2)
+MAIN_COMMIT=$(git rev-parse HEAD^2^2)
 {
     echo "## D-Flow FM build and tests (Linux, Intel oneAPI, Debug)"
     echo

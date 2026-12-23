@@ -31,6 +31,9 @@ contains
       integer :: precice_index
 
       cell_center_mesh_coordinates_3d(3::3) = -999.0_dp
+      if (count_layers < 1) then
+         return ! 2D model: the 3D mesh has no vertices and the layer administration is not available.
+      end if
       do cell_index_2d = 1, count_2d_cells
          call getkbotktop(cell_index_2d, bottom_cell_index_3d, top_cell_index_3d)
          call getlayerindices(cell_index_2d, bottom_layer_index, max_layer_count_from_bottom)
@@ -63,6 +66,9 @@ contains
       integer :: precice_index
 
       mesh_values = 0.0_c_double
+      if (count_layers < 1) then
+         return ! 2D model: the 3D mesh has no vertices and the layer administration is not available.
+      end if
       do cell_index_2d = 1, count_2d_cells
          call getkbotktop(cell_index_2d, bottom_cell_index_3d, top_cell_index_3d)
          call getlayerindices(cell_index_2d, bottom_layer_index, max_layer_count_from_bottom)
@@ -72,5 +78,26 @@ contains
          end do
       end do
    end subroutine pack_cell_center_mesh_data
+
+   !> Pack the top-layer value of a flow-node field onto the 2D cell-centered mesh.
+   !! For kmx == 0 the top layer is the 2D cell itself.
+   subroutine pack_top_layer_mesh_data(count_2d_cells, flow_values, mesh_values)
+      use m_get_kbot_ktop, only: getkbotktop
+
+      implicit none(type, external)
+
+      integer(kind=c_int), intent(in) :: count_2d_cells !< Number of horizontal mesh cells.
+      real(kind=c_double), dimension(:), intent(in) :: flow_values !< Field indexed by FM flow nodes.
+      real(kind=c_double), dimension(:), intent(out) :: mesh_values !< One value per 2D cell.
+
+      integer :: cell_index_2d
+      integer :: bottom_cell_index_3d
+      integer :: top_cell_index_3d
+
+      do cell_index_2d = 1, count_2d_cells
+         call getkbotktop(cell_index_2d, bottom_cell_index_3d, top_cell_index_3d)
+         mesh_values(cell_index_2d) = flow_values(top_cell_index_3d)
+      end do
+   end subroutine pack_top_layer_mesh_data
 
 end module fm_precice_adapter_utils
